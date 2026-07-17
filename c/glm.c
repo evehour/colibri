@@ -1092,6 +1092,14 @@ static int g_expert_budget=0; /* EXPERT_BUDGET=N -> cap distinct experts loaded 
                                * lowest-gate-weight experts from the cross-position union. MoE-Spec
                                * (arXiv 2602.16052): top-32 of 64 capture 93% routing weight. */
 static int64_t g_budget_dropped=0; /* total experts dropped by EXPERT_BUDGET across all layers */
+static int g_prefill_chunk=0; /* PREFILL_CHUNK=n: test-only chunked prefill — any forward larger than
+                               * n tokens runs as n-token chunks instead of one batch-union forward
+                               * (same mechanism as the incremental prefix-reuse prefill). Measurement
+                               * mode for docs/distributed plan.md M0(b): each chunk re-forms its own
+                               * expert union, so non-resident experts are re-read per chunk; the A/B
+                               * vs PREFILL_CHUNK=0 prices P2's re-read penalty. Doubles as the M6
+                               * "identically chunked single-process reference". NOT byte-identical to
+                               * unchunked (#100 class: kernel families are shape-selected). 0 = off. */
 /* CACHE_ROUTE (paper 2412.00099 max-rank): opt-in only. Keep true top-J always;
  * fill remaining slots preferring pin∪LRU experts ranked within top-M (or mass ROUTE_P). */
 static int g_cache_route=0;
@@ -3834,6 +3842,33 @@ static void kv_bind(Model *m, KVState *k){
 static void mtp_absorb(Model *m, const int *next_ids, const float *x, int S, int pos_base);
 static float *step(Model *m, const int *ids, int S, int pos_base){
     Cfg *c=&m->c; int D=c->hidden;
+    if(g_prefill_chunk>0 && S>g_prefill_chunk){
+        /* PREFILL_CHUNK (plan.md M0(b)): the chunk loop is repeated incremental prefill —
+         * KV causality holds because chunk k's rows are written before k+1 runs, exactly
+         * like the prefix-reuse path at :5086. MTP absorb coverage matches unchunked
+         * (every position except the global last has a known next id: the next chunk's
+         * first id supplies the boundary), so the A/B arms load the same absorb layers. */
+        float *logit=NULL;
+        for(int a=0;a<S;a+=g_prefill_chunk){
+            int n = S-a<g_prefill_chunk ? S-a : g_prefill_chunk;
+            float *x=falloc((int64_t)n*D);
+            for(int s=0;s<n;s++) embed_row(m, ids[a+s], x+(int64_t)s*D);
+            layers_forward(m,x,n,pos_base+a);
+            if(a+n==S && m->hlast) memcpy(m->hlast, x+(int64_t)(n-1)*D, D*sizeof(float));
+            if(m->has_mtp && g_draft>0){
+                int na = a+n<S ? n : n-1;   /* last chunk: final position's next id is unknown */
+                if(na>0) mtp_absorb(m, ids+a+1, x, na, pos_base+a);
+            }
+            if(a+n==S){
+                float *last=falloc(D); rmsnorm(last, x+(int64_t)(n-1)*D, m->final_norm, D, c->eps);
+                double th0=now_s();
+                logit=falloc(c->vocab); matmul_qt(logit,last,&m->lm_head,1);
+                m->t_head += now_s()-th0; free(last);
+            }
+            free(x);
+        }
+        return logit;
+    }
     float *x=falloc((int64_t)S*D);
     for(int s=0;s<S;s++) embed_row(m, ids[s], x+(int64_t)s*D);
     layers_forward(m,x,S,pos_base);
@@ -4410,6 +4445,7 @@ static void run_text(Model *m, const char *snap, const char *prompt, int ngen){
     fputs(prompt,stdout); fflush(stdout);
     kv_alloc(m, np+ngen+g_draft+2);
     int *all=malloc((np+ngen+g_draft+2)*sizeof(int)); memcpy(all,pids,np*sizeof(int));
+    uint64_t pf_h0=m->hits, pf_m0=m->miss;   /* M0(b): expert load/hit delta over the prefill */
     double prefill_t=now_s();
     float *logit=step(m,pids,np,0);
     if(g_repin>0){
@@ -4421,7 +4457,16 @@ static void run_text(Model *m, const char *snap, const char *prompt, int ngen){
         repin_pass_limit(m,limit);                  /* prompt routing seeds every GPU layer */
     }
     prefill_t=now_s()-prefill_t;
-    printf("PROFILO PREFILL (%.2fs):\n",prefill_t); profile_print(m,prefill_t);
+    {   /* pp tok/s + expert-load counts, side by side — the M0(b) A/B compares exactly
+         * these two numbers between PREFILL_CHUNK=n and PREFILL_CHUNK=0 (plan.md M0). */
+        uint64_t pfh=m->hits-pf_h0, pfm=m->miss-pf_m0, pft=pfh+pfm;
+        printf("PROFILO PREFILL (%.2fs, %.1f tok/s | expert loads %llu, hits %llu (%.1f%%)",
+            prefill_t, prefill_t>0?np/prefill_t:0.0,
+            (unsigned long long)pfm,(unsigned long long)pfh, pft?100.0*pfh/pft:0.0);
+        if(g_prefill_chunk>0) printf(" | PREFILL_CHUNK=%d (%d chunks)",
+            g_prefill_chunk,(np+g_prefill_chunk-1)/g_prefill_chunk);
+        printf("):\n"); profile_print(m,prefill_t);
+    }
     m->hits=m->miss=m->ereq=m->gpu_expert_calls=0;
     m->n_emit=m->n_fw=0;
     g_last_repin=0;
@@ -5867,6 +5912,16 @@ int main(int argc, char **argv){
         g_route_fp=fopen(getenv("ROUTE_TRACE"),"w");
         if(!g_route_fp) fprintf(stderr,"[ROUTE_TRACE] cannot open %s\n",getenv("ROUTE_TRACE"));
         else fprintf(stderr,"[ROUTE_TRACE] logging routing to %s\n",getenv("ROUTE_TRACE"));
+    }
+    g_prefill_chunk = getenv("PREFILL_CHUNK")?atoi(getenv("PREFILL_CHUNK")):0;
+    if(g_prefill_chunk<0) g_prefill_chunk=0;
+    if(g_prefill_chunk>0){
+        fprintf(stderr,"[PREFILL_CHUNK] test mode: forwards >%d tokens run in %d-token chunks "
+            "(expect re-reads of non-resident experts per chunk; NOT byte-identical to unchunked)\n",
+            g_prefill_chunk,g_prefill_chunk);
+        if(g_prefill_chunk<=4) fprintf(stderr,
+            "[PREFILL_CHUNK] warning: chunk <=4 crosses the EXPERT_BUDGET decode-only gate (S<=4) — "
+            "use a larger chunk for the M0(b) A/B\n");
     }
     g_repin = getenv("REPIN")?atoi(getenv("REPIN")):0;     /* RFC: re-pin ogni n token emessi (0=off) / live re-pin every n emitted tokens (0=off) */
     g_absorb = getenv("ABSORB")?atoi(getenv("ABSORB")):-1; /* -1 auto: assorbita per S<=4 */

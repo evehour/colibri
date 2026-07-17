@@ -100,6 +100,8 @@ These are for testing, benchmarking, or internal use — not part of the everyda
 | `PIN_FILL` | `0` | Fill the pinned store even without usage data. |
 | `MTP_DEBUG` / `MTP_PRENORM` / `MTP_SWAP` | off | MTP head debugging / ablations. |
 | `STATS` | unset | Write an expert-usage histogram to `STATS=<file>` at end of run. |
+| `ROUTE_TRACE` | unset | Append per-position routed expert ids (`call pos layer id:gate …`) to `ROUTE_TRACE=<file>` during normal runs. Order-preserving (unlike `STATS`); consumed by `c/tools/route_pairs.py` and the M0 cache simulator `c/tools/sim_expert_cache.py`. Measurement only — zero effect on computation. |
+| `PREFILL_CHUNK` | `0` (off) | Test-only chunked prefill: forwards larger than *n* tokens run as *n*-token chunks instead of one batch-union forward. Each chunk re-forms its own expert union, so non-resident experts are re-read per chunk — the A/B vs `PREFILL_CHUNK=0` measures P2's re-read penalty (`docs/distributed/plan.md` M0(b)). **Not byte-identical to unchunked** (#100 class: kernel families are shape-selected). |
 | `SCORE` | unset | Scoring/eval mode over `SCORE=<file>`. |
 | `REF` / `REF_FORCE` | `ref_glm.json` | Reference-output comparison mode. |
 | `REPLAY` | unset | Replay mode. |
