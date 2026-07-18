@@ -33,6 +33,11 @@ Both of the design's most expensive assumptions are measurable **on one
 existing host, before any transport code exists**. Half a day on the
 #136-class machine (or any host with a similar RAM:model ratio) moves the
 project's real go/no-go to the front.
+**Execution runbook (authoritative for the how): 
+[../runbooks/m0-assumption-check.md](../runbooks/m0-assumption-check.md)** —
+tool specs (`ROUTE_TRACE`, `sim_expert_cache.py`, `PREFILL_CHUNK`),
+calibration gate, measurement matrix, decision tables, and the doc updates
+each outcome forces.
 
 **M0(a) — residency→hit projection** (§3 calls it the load-bearing assumption
 of *every* gain estimate; it is a one-datapoint extrapolation, 27%→83% hit

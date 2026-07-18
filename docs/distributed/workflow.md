@@ -2,6 +2,9 @@
 
 Companion to [plan.md](plan.md). Everything here works without the 370 GB
 model until the deployment section.
+Revision 6 changes: §3 gains "Fresh-machine bootstrap" — toolchain install,
+pinned-commit clone, build, and the tiny-oracle validation gate for a Spark
+with nothing prepared, ahead of the existing network/build steps.
 Revision 5 changes: new §0 — the Phase 0 (plan.md M0) recipe: both
 load-bearing assumptions measured on one host with zero transport code;
 pp bench length respecified to n≥16 chunks (≥4k tokens).
@@ -10,6 +13,10 @@ Revision 4 changes: positive splits derived from the oracle's indexer map
 usage-growth smoke gate.
 
 ## 0. Phase 0 — measure the two load-bearing assumptions first (plan.md M0)
+
+**Full operational procedure: [../runbooks/m0-assumption-check.md](../runbooks/m0-assumption-check.md)**
+(prerequisites, tool specs, measurement matrix, decision tables, doc-update
+list). The sketch below is the summary; the runbook is authoritative.
 
 Runs on one existing host (ideally the #136-class Spark; any host with a
 similar RAM:model ratio works). No `pp.h`, no second machine.
@@ -101,6 +108,58 @@ asserts:
    exception.)
 
 ## 3. Two-Spark deployment
+
+### Fresh-machine bootstrap (per host)
+
+Starting point: a bare DGX Spark with nothing beyond the factory Ubuntu image
+— no toolchain, no clone, no model. Run this on **both** hosts before
+"Network" below; it ends where the "Build & run" section picks up.
+
+```bash
+# 1) build toolchain. python3 is only needed for the coli CLI wrapper, the
+#    tiny-oracle self-test below, and the model converter — the engine
+#    itself is dependency-free pure C (README "The idea"):
+sudo apt update
+sudo apt install -y build-essential git python3 python3-pip
+
+# 2) clone at the exact commit both hosts will run. Pin a commit rather than
+#    a branch tip: the HELLO kernel fingerprint (architecture.md §5) refuses
+#    a mismatched build, so "both hosts pulled main separately" is exactly
+#    the failure mode HELLO exists to catch, and it's cheaper to avoid than
+#    to debug from a refused handshake.
+git clone https://github.com/JustVugg/colibri.git
+cd colibri && git checkout <commit-or-tag>
+
+# 3) build. ARCH=native unlocks the i8mm SMMLA int8/int4 kernels on Grace
+#    cores (see "Build & run" below); ./setup.sh checks gcc/OpenMP first and
+#    self-tests against the tiny oracle if glm_tiny/ is already present:
+cd c && ./setup.sh
+
+# 4) full validation gate before trusting the build for a benchmark (plan.md
+#    "every milestone" contract, §2 above): the tiny oracle (2.4 MB, real
+#    architecture) needs a one-time python setup. Use test-c/test-python, not
+#    `make check` — check rebuilds a portable (non-native) glm first, which
+#    would silently replace the ARCH=native binary from step 3.
+pip install --user torch transformers safetensors huggingface_hub
+python3 tools/make_glm_oracle.py
+make test-c && make test-python
+SNAP=./glm_tiny TF=1 ./glm 64 16 16     # expect "32/32 positions"
+
+# 5) confirm both hosts agree before wiring the network — catches a stray
+#    uncommitted patch or a checkout drift now, which is cheaper than
+#    debugging it from a HELLO rejection later:
+git rev-parse HEAD                       # must match on both hosts
+```
+
+Optional: GB10's Blackwell GPU is not required (the engine streams experts on
+CPU by default) but can be added as a resident-expert tier with `make glm
+CUDA=1` — see the README CUDA section. Not exercised by anything in this
+directory; PP/EP device placement is per-host and orthogonal to the split
+(architecture.md §7).
+
+Mount the model's target drive (`/nvme` in the commands below) on both hosts
+before "Model placement" next — P1 keeps a full ~370 GB copy per host, so
+size accordingly.
 
 ### Network
 
